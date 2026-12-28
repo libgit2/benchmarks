@@ -12,7 +12,7 @@ function ComparisonResults() {
   let startingDate = searchParams.get('date');
 
   if (!startingPlatform) {
-    startingPlatform = 'linux';
+    startingPlatform = 'macos';
   }
 
   if (!startingDate) {
