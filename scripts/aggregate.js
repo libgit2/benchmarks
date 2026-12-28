@@ -19,7 +19,7 @@ for (const date of dates) {
         results.push({
           date: date,
           platform: platform,
-          file: `${item.path}/${item.name}`
+          file: `${item.parentPath}/${item.name}`
         });
       }
     }
