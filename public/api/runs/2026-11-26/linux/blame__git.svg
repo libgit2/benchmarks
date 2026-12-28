@@ -1,0 +1,2768 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1200" height="614" onload="init(evt)" viewBox="0 0 1200 614" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+
+<style type="text/css">
+	text { font-family:Verdana; font-size:12px; fill:rgb(0,0,0); }
+	#search, #ignorecase { opacity:0.1; cursor:pointer; }
+	#search:hover, #search.show, #ignorecase:hover, #ignorecase.show { opacity:1; }
+	#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+	#title { text-anchor:middle; font-size:17px}
+	#unzoom { cursor:pointer; }
+	#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+	.hide { display:none; }
+	.parent { opacity:0.5; }
+</style>
+<script type="text/ecmascript">
+<![CDATA[
+	"use strict";
+	var details, searchbtn, unzoombtn, matchedtxt, svg, searching, currentSearchTerm, ignorecase, ignorecaseBtn;
+	function init(evt) {
+		details = document.getElementById("details").firstChild;
+		searchbtn = document.getElementById("search");
+		ignorecaseBtn = document.getElementById("ignorecase");
+		unzoombtn = document.getElementById("unzoom");
+		matchedtxt = document.getElementById("matched");
+		svg = document.getElementsByTagName("svg")[0];
+		searching = 0;
+		currentSearchTerm = null;
+
+		// use GET parameters to restore a flamegraphs state.
+		var params = get_params();
+		if (params.x && params.y)
+			zoom(find_group(document.querySelector('[x="' + params.x + '"][y="' + params.y + '"]')));
+                if (params.s) search(params.s);
+	}
+
+	// event listeners
+	window.addEventListener("click", function(e) {
+		var target = find_group(e.target);
+		if (target) {
+			if (target.nodeName == "a") {
+				if (e.ctrlKey === false) return;
+				e.preventDefault();
+			}
+			if (target.classList.contains("parent")) unzoom(true);
+			zoom(target);
+			if (!document.querySelector('.parent')) {
+				// we have basically done a clearzoom so clear the url
+				var params = get_params();
+				if (params.x) delete params.x;
+				if (params.y) delete params.y;
+				history.replaceState(null, null, parse_params(params));
+				unzoombtn.classList.add("hide");
+				return;
+			}
+
+			// set parameters for zoom state
+			var el = target.querySelector("rect");
+			if (el && el.attributes && el.attributes.y && el.attributes._orig_x) {
+				var params = get_params()
+				params.x = el.attributes._orig_x.value;
+				params.y = el.attributes.y.value;
+				history.replaceState(null, null, parse_params(params));
+			}
+		}
+		else if (e.target.id == "unzoom") clearzoom();
+		else if (e.target.id == "search") search_prompt();
+		else if (e.target.id == "ignorecase") toggle_ignorecase();
+	}, false)
+
+	// mouse-over for info
+	// show
+	window.addEventListener("mouseover", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = "Function: " + g_to_text(target);
+	}, false)
+
+	// clear
+	window.addEventListener("mouseout", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = ' ';
+	}, false)
+
+	// ctrl-F for search
+	// ctrl-I to toggle case-sensitive search
+	window.addEventListener("keydown",function (e) {
+		if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+			e.preventDefault();
+			search_prompt();
+		}
+		else if (e.ctrlKey && e.keyCode === 73) {
+			e.preventDefault();
+			toggle_ignorecase();
+		}
+	}, false)
+
+	// functions
+	function get_params() {
+		var params = {};
+		var paramsarr = window.location.search.substr(1).split('&');
+		for (var i = 0; i < paramsarr.length; ++i) {
+			var tmp = paramsarr[i].split("=");
+			if (!tmp[0] || !tmp[1]) continue;
+			params[tmp[0]]  = decodeURIComponent(tmp[1]);
+		}
+		return params;
+	}
+	function parse_params(params) {
+		var uri = "?";
+		for (var key in params) {
+			uri += key + '=' + encodeURIComponent(params[key]) + '&';
+		}
+		if (uri.slice(-1) == "&")
+			uri = uri.substring(0, uri.length - 1);
+		if (uri == '?')
+			uri = window.location.href.split('?')[0];
+		return uri;
+	}
+	function find_child(node, selector) {
+		var children = node.querySelectorAll(selector);
+		if (children.length) return children[0];
+	}
+	function find_group(node) {
+		var parent = node.parentElement;
+		if (!parent) return;
+		if (parent.id == "frames") return node;
+		return find_group(parent);
+	}
+	function orig_save(e, attr, val) {
+		if (e.attributes["_orig_" + attr] != undefined) return;
+		if (e.attributes[attr] == undefined) return;
+		if (val == undefined) val = e.attributes[attr].value;
+		e.setAttribute("_orig_" + attr, val);
+	}
+	function orig_load(e, attr) {
+		if (e.attributes["_orig_"+attr] == undefined) return;
+		e.attributes[attr].value = e.attributes["_orig_" + attr].value;
+		e.removeAttribute("_orig_"+attr);
+	}
+	function g_to_text(e) {
+		var text = find_child(e, "title").firstChild.nodeValue;
+		return (text)
+	}
+	function g_to_func(e) {
+		var func = g_to_text(e);
+		// if there's any manipulation we want to do to the function
+		// name before it's searched, do it here before returning.
+		return (func);
+	}
+	function update_text(e) {
+		var r = find_child(e, "rect");
+		var t = find_child(e, "text");
+		var w = parseFloat(r.attributes.width.value) -3;
+		var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+		t.attributes.x.value = parseFloat(r.attributes.x.value) + 3;
+
+		// Smaller than this size won't fit anything
+		if (w < 2 * 12 * 0.59) {
+			t.textContent = "";
+			return;
+		}
+
+		t.textContent = txt;
+		var sl = t.getSubStringLength(0, txt.length);
+		// check if only whitespace or if we can fit the entire string into width w
+		if (/^ *$/.test(txt) || sl < w)
+			return;
+
+		// this isn't perfect, but gives a good starting point
+		// and avoids calling getSubStringLength too often
+		var start = Math.floor((w/sl) * txt.length);
+		for (var x = start; x > 0; x = x-2) {
+			if (t.getSubStringLength(0, x + 2) <= w) {
+				t.textContent = txt.substring(0, x) + "..";
+				return;
+			}
+		}
+		t.textContent = "";
+	}
+
+	// zoom
+	function zoom_reset(e) {
+		if (e.attributes != undefined) {
+			orig_load(e, "x");
+			orig_load(e, "width");
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_reset(c[i]);
+		}
+	}
+	function zoom_child(e, x, ratio) {
+		if (e.attributes != undefined) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = (parseFloat(e.attributes.x.value) - x - 10) * ratio + 10;
+				if (e.tagName == "text")
+					e.attributes.x.value = find_child(e.parentNode, "rect[x]").attributes.x.value + 3;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseFloat(e.attributes.width.value) * ratio;
+			}
+		}
+
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_child(c[i], x - 10, ratio);
+		}
+	}
+	function zoom_parent(e) {
+		if (e.attributes) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = 10;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseInt(svg.width.baseVal.value) - (10 * 2);
+			}
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_parent(c[i]);
+		}
+	}
+	function zoom(node) {
+		var attr = find_child(node, "rect").attributes;
+		var width = parseFloat(attr.width.value);
+		var xmin = parseFloat(attr.x.value);
+		var xmax = parseFloat(xmin + width);
+		var ymin = parseFloat(attr.y.value);
+		var ratio = (svg.width.baseVal.value - 2 * 10) / width;
+
+		// XXX: Workaround for JavaScript float issues (fix me)
+		var fudge = 0.0001;
+
+		unzoombtn.classList.remove("hide");
+
+		var el = document.getElementById("frames").children;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var a = find_child(e, "rect").attributes;
+			var ex = parseFloat(a.x.value);
+			var ew = parseFloat(a.width.value);
+			var upstack;
+			// Is it an ancestor
+			if (0 == 0) {
+				upstack = parseFloat(a.y.value) > ymin;
+			} else {
+				upstack = parseFloat(a.y.value) < ymin;
+			}
+			if (upstack) {
+				// Direct ancestor
+				if (ex <= xmin && (ex+ew+fudge) >= xmax) {
+					e.classList.add("parent");
+					zoom_parent(e);
+					update_text(e);
+				}
+				// not in current path
+				else
+					e.classList.add("hide");
+			}
+			// Children maybe
+			else {
+				// no common path
+				if (ex < xmin || ex + fudge >= xmax) {
+					e.classList.add("hide");
+				}
+				else {
+					zoom_child(e, xmin, ratio);
+					update_text(e);
+				}
+			}
+		}
+		search();
+	}
+	function unzoom(dont_update_text) {
+		unzoombtn.classList.add("hide");
+		var el = document.getElementById("frames").children;
+		for(var i = 0; i < el.length; i++) {
+			el[i].classList.remove("parent");
+			el[i].classList.remove("hide");
+			zoom_reset(el[i]);
+			if(!dont_update_text) update_text(el[i]);
+		}
+		search();
+	}
+	function clearzoom() {
+		unzoom();
+
+		// remove zoom state
+		var params = get_params();
+		if (params.x) delete params.x;
+		if (params.y) delete params.y;
+		history.replaceState(null, null, parse_params(params));
+	}
+
+	// search
+	function toggle_ignorecase() {
+		ignorecase = !ignorecase;
+		if (ignorecase) {
+			ignorecaseBtn.classList.add("show");
+		} else {
+			ignorecaseBtn.classList.remove("show");
+		}
+		reset_search();
+		search();
+	}
+	function reset_search() {
+		var el = document.querySelectorAll("#frames rect");
+		for (var i = 0; i < el.length; i++) {
+			orig_load(el[i], "fill")
+		}
+		var params = get_params();
+		delete params.s;
+		history.replaceState(null, null, parse_params(params));
+	}
+	function search_prompt() {
+		if (!searching) {
+			var term = prompt("Enter a search term (regexp " +
+			    "allowed, eg: ^ext4_)"
+			    + (ignorecase ? ", ignoring case" : "")
+			    + "\nPress Ctrl-i to toggle case sensitivity", "");
+			if (term != null) search(term);
+		} else {
+			reset_search();
+			searching = 0;
+			currentSearchTerm = null;
+			searchbtn.classList.remove("show");
+			searchbtn.firstChild.nodeValue = "Search"
+			matchedtxt.classList.add("hide");
+			matchedtxt.firstChild.nodeValue = ""
+		}
+	}
+	function search(term) {
+		if (term) currentSearchTerm = term;
+		if (currentSearchTerm === null) return;
+
+		var re = new RegExp(currentSearchTerm, ignorecase ? 'i' : '');
+		var el = document.getElementById("frames").children;
+		var matches = new Object();
+		var maxwidth = 0;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var func = g_to_func(e);
+			var rect = find_child(e, "rect");
+			if (func == null || rect == null)
+				continue;
+
+			// Save max width. Only works as we have a root frame
+			var w = parseFloat(rect.attributes.width.value);
+			if (w > maxwidth)
+				maxwidth = w;
+
+			if (func.match(re)) {
+				// highlight
+				var x = parseFloat(rect.attributes.x.value);
+				orig_save(rect, "fill");
+				rect.attributes.fill.value = "rgb(230,0,230)";
+
+				// remember matches
+				if (matches[x] == undefined) {
+					matches[x] = w;
+				} else {
+					if (w > matches[x]) {
+						// overwrite with parent
+						matches[x] = w;
+					}
+				}
+				searching = 1;
+			}
+		}
+		if (!searching)
+			return;
+		var params = get_params();
+		params.s = currentSearchTerm;
+		history.replaceState(null, null, parse_params(params));
+
+		searchbtn.classList.add("show");
+		searchbtn.firstChild.nodeValue = "Reset Search";
+
+		// calculate percent matched, excluding vertical overlap
+		var count = 0;
+		var lastx = -1;
+		var lastw = 0;
+		var keys = Array();
+		for (k in matches) {
+			if (matches.hasOwnProperty(k))
+				keys.push(k);
+		}
+		// sort the matched frames by their x location
+		// ascending, then width descending
+		keys.sort(function(a, b){
+			return a - b;
+		});
+		// Step through frames saving only the biggest bottom-up frames
+		// thanks to the sort order. This relies on the tree property
+		// where children are always smaller than their parents.
+		var fudge = 0.0001;	// JavaScript floating point
+		for (var k in keys) {
+			var x = parseFloat(keys[k]);
+			var w = matches[keys[k]];
+			if (x >= lastx + lastw - fudge) {
+				count += w;
+				lastx = x;
+				lastw = w;
+			}
+		}
+		// display matched percent
+		matchedtxt.classList.remove("hide");
+		var pct = 100 * count / maxwidth;
+		if (pct != 100) pct = pct.toFixed(1)
+		matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+	}
+]]>
+</script>
+<rect x="0.0" y="0" width="1200.0" height="614.0" fill="url(#background)"  />
+<text id="details" x="10.00" y="597" > </text>
+<text id="unzoom" x="10.00" y="24" class="hide">Reset Zoom</text>
+<text id="search" x="1090.00" y="24" >Search</text>
+<text id="ignorecase" x="1174.00" y="24" >ic</text>
+<text id="matched" x="1090.00" y="597" > </text>
+<g id="frames">
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="324.3" y="405" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.28" y="415.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="48.9" y="389" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="51.95" y="399.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="52.5" y="485" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="55.48" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,004,004 samples, 0.02%)</title><rect x="73.9" y="373" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.90" y="383.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="405" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="415.5" ></text>
+</g>
+<g >
+<title>sha1_recompression_step (109,109,109 samples, 0.56%)</title><rect x="272.6" y="517" width="6.6" height="15.0" fill="rgba(55,125,205,0.22)" rx="2" ry="2" />
+<text  x="275.61" y="527.5" ></text>
+</g>
+<g >
+<title>sha1_process (182,182,182 samples, 0.94%)</title><rect x="268.2" y="533" width="11.0" height="15.0" fill="rgba(241,80,47,0.72)" rx="2" ry="2" />
+<text  x="271.16" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="453" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="463.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (7,007,007 samples, 0.04%)</title><rect x="104.4" y="437" width="0.4" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="107.39" y="447.5" ></text>
+</g>
+<g >
+<title>git__strndup (3,003,003 samples, 0.02%)</title><rect x="42.1" y="517" width="0.2" height="15.0" fill="rgba(55,125,205,0.58)" rx="2" ry="2" />
+<text  x="45.13" y="527.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (4,004,004 samples, 0.02%)</title><rect x="52.0" y="453" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="54.99" y="463.5" ></text>
+</g>
+<g >
+<title>git__realloc (6,006,006 samples, 0.03%)</title><rect x="108.8" y="517" width="0.4" height="15.0" fill="rgba(55,125,205,0.53)" rx="2" ry="2" />
+<text  x="111.84" y="527.5" ></text>
+</g>
+<g >
+<title>[libcoreclr.so] (6,006,006 samples, 0.03%)</title><rect x="10.1" y="501" width="0.3" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="13.06" y="511.5" ></text>
+</g>
+<g >
+<title>hashsig_heap_down (9,009,009 samples, 0.05%)</title><rect x="154.8" y="517" width="0.5" height="15.0" fill="rgba(55,125,205,0.44)" rx="2" ry="2" />
+<text  x="157.78" y="527.5" ></text>
+</g>
+<g >
+<title>ExtHandler (3,003,003 samples, 0.02%)</title><rect x="11.9" y="549" width="0.2" height="15.0" fill="rgba(55,125,205,0.26)" rx="2" ry="2" />
+<text  x="14.95" y="559.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="48.9" y="357" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="51.95" y="367.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_unlock (3,003,003 samples, 0.02%)</title><rect x="40.8" y="501" width="0.2" height="15.0" fill="rgba(241,80,47,0.62)" rx="2" ry="2" />
+<text  x="43.79" y="511.5" ></text>
+</g>
+<g >
+<title>cache_add (9,009,009 samples, 0.05%)</title><rect x="104.4" y="517" width="0.5" height="15.0" fill="rgba(241,80,47,0.94)" rx="2" ry="2" />
+<text  x="107.39" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="213" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="223.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="324.3" y="437" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.28" y="447.5" ></text>
+</g>
+<g >
+<title>[unknown] (15,015,015 samples, 0.08%)</title><rect x="32.6" y="501" width="1.0" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="35.64" y="511.5" ></text>
+</g>
+<g >
+<title>git_oid_equal (3,003,003 samples, 0.02%)</title><rect x="102.4" y="533" width="0.2" height="15.0" fill="rgba(241,80,47,0.75)" rx="2" ry="2" />
+<text  x="105.38" y="543.5" ></text>
+</g>
+<g >
+<title>git_blame__like_git (7,007,007 samples, 0.04%)</title><rect x="87.2" y="533" width="0.5" height="15.0" fill="rgba(241,80,47,0.75)" rx="2" ry="2" />
+<text  x="90.23" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="309" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="319.5" ></text>
+</g>
+<g >
+<title>packfile_unpack_header1 (12,012,012 samples, 0.06%)</title><rect x="49.3" y="501" width="0.7" height="15.0" fill="rgba(55,125,205,0.42)" rx="2" ry="2" />
+<text  x="52.25" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (11,011,011 samples, 0.06%)</title><rect x="10.5" y="453" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.55" y="463.5" ></text>
+</g>
+<g >
+<title>same_suspect (3,003,003 samples, 0.02%)</title><rect x="58.3" y="517" width="0.2" height="15.0" fill="rgba(55,125,205,0.40)" rx="2" ry="2" />
+<text  x="61.32" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (11,011,011 samples, 0.06%)</title><rect x="32.9" y="469" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="35.88" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="1189.4" y="309" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="1192.39" y="319.5" ></text>
+</g>
+<g >
+<title>git_config_list_pathmap_iterate (2,002,002 samples, 0.01%)</title><rect x="91.4" y="501" width="0.1" height="15.0" fill="rgba(55,125,205,0.24)" rx="2" ry="2" />
+<text  x="94.37" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="67.6" y="325" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="70.57" y="335.5" ></text>
+</g>
+<g >
+<title>git_config_list_append (10,010,010 samples, 0.05%)</title><rect x="47.0" y="517" width="0.6" height="15.0" fill="rgba(55,125,205,0.26)" rx="2" ry="2" />
+<text  x="50.00" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="517" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="74.0" y="261" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="77.02" y="271.5" ></text>
+</g>
+<g >
+<title>hashsig_cmp_max (2,002,002 samples, 0.01%)</title><rect x="100.7" y="437" width="0.1" height="15.0" fill="rgba(55,125,205,0.33)" rx="2" ry="2" />
+<text  x="103.68" y="447.5" ></text>
+</g>
+<g >
+<title>config_file_is_modified (2,002,002 samples, 0.01%)</title><rect x="61.2" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.33)" rx="2" ry="2" />
+<text  x="64.24" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="10.2" y="325" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.18" y="335.5" ></text>
+</g>
+<g >
+<title>config_snapshot_open (2,002,002 samples, 0.01%)</title><rect x="61.7" y="533" width="0.1" height="15.0" fill="rgba(55,125,205,0.57)" rx="2" ry="2" />
+<text  x="64.67" y="543.5" ></text>
+</g>
+<g >
+<title>all (19,408,408,389 samples, 100%)</title><rect x="10.0" y="565" width="1180.0" height="15.0" fill="rgba(55,125,205,0.34)" rx="2" ry="2" />
+<text  x="13.00" y="575.5" ></text>
+</g>
+<g >
+<title>[unknown] (6,006,006 samples, 0.03%)</title><rect x="33.2" y="341" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="36.19" y="351.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (6,006,006 samples, 0.03%)</title><rect x="98.8" y="405" width="0.4" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="101.79" y="415.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (8,008,008 samples, 0.04%)</title><rect x="100.1" y="421" width="0.5" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="103.13" y="431.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="92.6" y="373" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="95.59" y="383.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="10.6" y="341" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.61" y="351.5" ></text>
+</g>
+<g >
+<title>:1991 (11,011,011 samples, 0.06%)</title><rect x="10.5" y="549" width="0.7" height="15.0" fill="rgba(55,125,205,0.43)" rx="2" ry="2" />
+<text  x="13.55" y="559.5" ></text>
+</g>
+<g >
+<title>git_diff__from_iterators (17,017,017 samples, 0.09%)</title><rect x="92.8" y="533" width="1.1" height="15.0" fill="rgba(55,125,205,0.41)" rx="2" ry="2" />
+<text  x="95.83" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (11,011,011 samples, 0.06%)</title><rect x="10.5" y="485" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.55" y="495.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="106.4" y="485" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="109.40" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="133" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="143.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="341" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="351.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="32.9" y="437" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="35.94" y="447.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="324.3" y="501" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.28" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="101" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="111.5" ></text>
+</g>
+<g >
+<title>fstatat64 (95,095,095 samples, 0.49%)</title><rect x="62.1" y="533" width="5.8" height="15.0" fill="rgba(55,125,205,0.53)" rx="2" ry="2" />
+<text  x="65.10" y="543.5" ></text>
+</g>
+<g >
+<title>pass_blame (61,061,061 samples, 0.31%)</title><rect x="42.5" y="501" width="3.7" height="15.0" fill="rgba(241,80,47,0.92)" rx="2" ry="2" />
+<text  x="45.50" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (57,057,057 samples, 0.29%)</title><rect x="64.4" y="389" width="3.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="67.41" y="399.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="145.7" y="469" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="148.66" y="479.5" ></text>
+</g>
+<g >
+<title>git_cache_oidmap_get (6,006,006 samples, 0.03%)</title><rect x="58.6" y="517" width="0.4" height="15.0" fill="rgba(241,80,47,0.71)" rx="2" ry="2" />
+<text  x="61.63" y="527.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="74.8" y="469" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="77.82" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="74.0" y="293" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.96" y="303.5" ></text>
+</g>
+<g >
+<title>[unknown] (19,019,019 samples, 0.10%)</title><rect x="39.8" y="517" width="1.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="42.82" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="92.5" y="453" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="95.53" y="463.5" ></text>
+</g>
+<g >
+<title>git_str_dispose (8,008,008 samples, 0.04%)</title><rect x="106.2" y="533" width="0.4" height="15.0" fill="rgba(55,125,205,0.30)" rx="2" ry="2" />
+<text  x="109.16" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (30,030,030 samples, 0.15%)</title><rect x="66.1" y="357" width="1.8" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="69.05" y="367.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="324.3" y="469" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.28" y="479.5" ></text>
+</g>
+<g >
+<title>pass_blame_to_parent (7,007,007 samples, 0.04%)</title><rect x="87.2" y="501" width="0.5" height="15.0" fill="rgba(55,125,205,0.24)" rx="2" ry="2" />
+<text  x="90.23" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="485" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="495.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="108.8" y="485" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="111.84" y="495.5" ></text>
+</g>
+<g >
+<title>pool_alloc_page (5,005,005 samples, 0.03%)</title><rect x="51.9" y="485" width="0.3" height="15.0" fill="rgba(241,80,47,0.67)" rx="2" ry="2" />
+<text  x="54.93" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="389" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="399.5" ></text>
+</g>
+<g >
+<title>[unknown] (6,006,006 samples, 0.03%)</title><rect x="33.2" y="357" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="36.19" y="367.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="10.6" y="389" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.61" y="399.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="42.1" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="45.13" y="479.5" ></text>
+</g>
+<g >
+<title>git_error_vset (3,003,003 samples, 0.02%)</title><rect x="94.3" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.24)" rx="2" ry="2" />
+<text  x="97.29" y="543.5" ></text>
+</g>
+<g >
+<title>git__malloc (3,003,003 samples, 0.02%)</title><rect x="105.0" y="517" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="108.00" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="324.3" y="533" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.28" y="543.5" ></text>
+</g>
+<g >
+<title>xdl_hash_record (12,012,012 samples, 0.06%)</title><rect x="56.5" y="517" width="0.7" height="15.0" fill="rgba(55,125,205,0.54)" rx="2" ry="2" />
+<text  x="59.50" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="33.1" y="389" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="36.13" y="399.5" ></text>
+</g>
+<g >
+<title>pack_entry_find_offset (6,006,006 samples, 0.03%)</title><rect x="53.9" y="517" width="0.4" height="15.0" fill="rgba(241,80,47,0.73)" rx="2" ry="2" />
+<text  x="56.94" y="527.5" ></text>
+</g>
+<g >
+<title>git_config_list_headmap__put_idx (6,006,006 samples, 0.03%)</title><rect x="47.2" y="485" width="0.4" height="15.0" fill="rgba(55,125,205,0.46)" rx="2" ry="2" />
+<text  x="50.25" y="495.5" ></text>
+</g>
+<g >
+<title>git_packfile_unpack_header (21,021,021 samples, 0.11%)</title><rect x="48.8" y="517" width="1.2" height="15.0" fill="rgba(55,125,205,0.57)" rx="2" ry="2" />
+<text  x="51.77" y="527.5" ></text>
+</g>
+<g >
+<title>__bswap_32 (5,005,005 samples, 0.03%)</title><rect x="54.0" y="485" width="0.3" height="15.0" fill="rgba(55,125,205,0.52)" rx="2" ry="2" />
+<text  x="57.00" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="357" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="367.5" ></text>
+</g>
+<g >
+<title>git_config_list_headmap__resize (3,003,003 samples, 0.02%)</title><rect x="47.7" y="517" width="0.2" height="15.0" fill="rgba(55,125,205,0.32)" rx="2" ry="2" />
+<text  x="50.67" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (8,008,008 samples, 0.04%)</title><rect x="10.7" y="85" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.73" y="95.5" ></text>
+</g>
+<g >
+<title>[unknown] (8,008,008 samples, 0.04%)</title><rect x="10.7" y="149" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.73" y="159.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (10,010,010 samples, 0.05%)</title><rect x="74.3" y="501" width="0.6" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="77.33" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="453" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="463.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_lock@plt (2,002,002 samples, 0.01%)</title><rect x="158.7" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.34)" rx="2" ry="2" />
+<text  x="161.74" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="517" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="10.6" y="357" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.61" y="367.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (12,012,012 samples, 0.06%)</title><rect x="92.0" y="485" width="0.8" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="95.04" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="41.1" y="485" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="44.10" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="10.6" y="325" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.61" y="335.5" ></text>
+</g>
+<g >
+<title>git_hashsig_create (43,043,043 samples, 0.22%)</title><rect x="98.4" y="533" width="2.6" height="15.0" fill="rgba(241,80,47,0.71)" rx="2" ry="2" />
+<text  x="101.43" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.6" y="309" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.64" y="319.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="118.0" y="517" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="120.96" y="527.5" ></text>
+</g>
+<g >
+<title>[libcrypto.so.3] (3,003,003 samples, 0.02%)</title><rect x="158.0" y="437" width="0.2" height="15.0" fill="rgba(241,80,47,0.68)" rx="2" ry="2" />
+<text  x="161.01" y="447.5" ></text>
+</g>
+<g >
+<title>[unknown] (9,009,009 samples, 0.05%)</title><rect x="33.0" y="421" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="36.00" y="431.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="325" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="335.5" ></text>
+</g>
+<g >
+<title>git_pool_malloc (31,031,031 samples, 0.16%)</title><rect x="50.3" y="517" width="1.9" height="15.0" fill="rgba(55,125,205,0.20)" rx="2" ry="2" />
+<text  x="53.35" y="527.5" ></text>
+</g>
+<g >
+<title>strerror_l (2,002,002 samples, 0.01%)</title><rect x="94.4" y="517" width="0.1" height="15.0" fill="rgba(241,80,47,0.84)" rx="2" ry="2" />
+<text  x="97.35" y="527.5" ></text>
+</g>
+<g >
+<title>git__malloc (21,021,021 samples, 0.11%)</title><rect x="67.9" y="517" width="1.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="70.88" y="527.5" ></text>
+</g>
+<g >
+<title>fstatat64 (5,005,005 samples, 0.03%)</title><rect x="41.1" y="517" width="0.3" height="15.0" fill="rgba(55,125,205,0.53)" rx="2" ry="2" />
+<text  x="44.10" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (16,016,016 samples, 0.08%)</title><rect x="66.9" y="341" width="1.0" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="69.90" y="351.5" ></text>
+</g>
+<g >
+<title>git_config_list_pathmap_dispose (3,003,003 samples, 0.02%)</title><rect x="91.2" y="501" width="0.2" height="15.0" fill="rgba(241,80,47,0.91)" rx="2" ry="2" />
+<text  x="94.19" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,004,004 samples, 0.02%)</title><rect x="33.3" y="325" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="36.31" y="335.5" ></text>
+</g>
+<g >
+<title>__libc_start_main (2,002,002 samples, 0.01%)</title><rect x="324.5" y="517" width="0.1" height="15.0" fill="rgba(241,80,47,0.70)" rx="2" ry="2" />
+<text  x="327.52" y="527.5" ></text>
+</g>
+<g >
+<title>git__free (2,002,002 samples, 0.01%)</title><rect x="106.4" y="517" width="0.1" height="15.0" fill="rgba(241,80,47,0.81)" rx="2" ry="2" />
+<text  x="109.40" y="527.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (10,010,010 samples, 0.05%)</title><rect x="90.2" y="469" width="0.6" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="93.21" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="405" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="415.5" ></text>
+</g>
+<g >
+<title>tree_iterator_advance (86,086,086 samples, 0.44%)</title><rect x="279.8" y="533" width="5.3" height="15.0" fill="rgba(241,80,47,0.69)" rx="2" ry="2" />
+<text  x="282.85" y="543.5" ></text>
+</g>
+<g >
+<title>git_config_list_headmap_put (7,007,007 samples, 0.04%)</title><rect x="47.2" y="501" width="0.4" height="15.0" fill="rgba(241,80,47,0.89)" rx="2" ry="2" />
+<text  x="50.19" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="11.4" y="37" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.40" y="47.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="41.1" y="453" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="44.10" y="463.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="117" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="127.5" ></text>
+</g>
+<g >
+<title>qsort_r (22,022,022 samples, 0.11%)</title><rect x="99.7" y="517" width="1.3" height="15.0" fill="rgba(241,80,47,0.72)" rx="2" ry="2" />
+<text  x="102.71" y="527.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="91.0" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="94.00" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="49.1" y="341" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="52.13" y="351.5" ></text>
+</g>
+<g >
+<title>inflateInit2_ (13,013,013 samples, 0.07%)</title><rect x="145.2" y="517" width="0.8" height="15.0" fill="rgba(241,80,47,0.81)" rx="2" ry="2" />
+<text  x="148.23" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="41.2" y="373" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="44.22" y="383.5" ></text>
+</g>
+<g >
+<title>git_pathspec__match (3,003,003 samples, 0.02%)</title><rect x="50.0" y="517" width="0.2" height="15.0" fill="rgba(55,125,205,0.25)" rx="2" ry="2" />
+<text  x="53.05" y="527.5" ></text>
+</g>
+<g >
+<title>similarity_measure (2,002,002 samples, 0.01%)</title><rect x="54.4" y="517" width="0.1" height="15.0" fill="rgba(55,125,205,0.21)" rx="2" ry="2" />
+<text  x="57.37" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="69" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="79.5" ></text>
+</g>
+<g >
+<title>[libcoreclr.so] (6,006,006 samples, 0.03%)</title><rect x="10.1" y="421" width="0.3" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="13.06" y="431.5" ></text>
+</g>
+<g >
+<title>realloc (4,004,004 samples, 0.02%)</title><rect x="109.0" y="501" width="0.2" height="15.0" fill="rgba(241,80,47,0.86)" rx="2" ry="2" />
+<text  x="111.96" y="511.5" ></text>
+</g>
+<g >
+<title>git_oid_is_zero (2,002,002 samples, 0.01%)</title><rect x="104.1" y="533" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="107.09" y="543.5" ></text>
+</g>
+<g >
+<title>ubc_check (633,633,633 samples, 3.26%)</title><rect x="285.7" y="533" width="38.5" height="15.0" fill="rgba(55,125,205,0.55)" rx="2" ry="2" />
+<text  x="288.69" y="543.5" >ubc..</text>
+</g>
+<g >
+<title>git__reallocarray (10,010,010 samples, 0.05%)</title><rect x="41.5" y="517" width="0.6" height="15.0" fill="rgba(55,125,205,0.41)" rx="2" ry="2" />
+<text  x="44.53" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="324.3" y="421" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.28" y="431.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="145.9" y="309" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.90" y="319.5" ></text>
+</g>
+<g >
+<title>git_str_oom (2,002,002 samples, 0.01%)</title><rect x="284.0" y="501" width="0.2" height="15.0" fill="rgba(55,125,205,0.54)" rx="2" ry="2" />
+<text  x="287.05" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="485" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="495.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (15,015,015 samples, 0.08%)</title><rect x="99.9" y="453" width="0.9" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="102.89" y="463.5" ></text>
+</g>
+<g >
+<title>[ld-linux-x86-64.so.2] (2,002,002 samples, 0.01%)</title><rect x="14.5" y="517" width="0.1" height="15.0" fill="rgba(241,80,47,0.82)" rx="2" ry="2" />
+<text  x="17.50" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="74.0" y="277" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="77.02" y="287.5" ></text>
+</g>
+<g >
+<title>same_suspect (12,012,012 samples, 0.06%)</title><rect x="46.2" y="501" width="0.7" height="15.0" fill="rgba(55,125,205,0.40)" rx="2" ry="2" />
+<text  x="49.21" y="511.5" ></text>
+</g>
+<g >
+<title>git_hashmap_str_hash (4,004,004 samples, 0.02%)</title><rect x="40.2" y="453" width="0.3" height="15.0" fill="rgba(55,125,205,0.44)" rx="2" ry="2" />
+<text  x="43.25" y="463.5" ></text>
+</g>
+<g >
+<title>X509_STORE_set_default_paths_ex (4,004,004 samples, 0.02%)</title><rect x="158.0" y="517" width="0.3" height="15.0" fill="rgba(55,125,205,0.41)" rx="2" ry="2" />
+<text  x="161.01" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (11,011,011 samples, 0.06%)</title><rect x="10.5" y="437" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.55" y="447.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="41.2" y="405" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="44.22" y="415.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="357" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="367.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (14,014,014 samples, 0.07%)</title><rect x="1189.1" y="357" width="0.9" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="1192.15" y="367.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="145.9" y="341" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.90" y="351.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="389" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="399.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="324.3" y="453" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.28" y="463.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="92.5" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="95.53" y="479.5" ></text>
+</g>
+<g >
+<title>git_config_list_free (24,024,024 samples, 0.12%)</title><rect x="90.0" y="533" width="1.5" height="15.0" fill="rgba(241,80,47,0.78)" rx="2" ry="2" />
+<text  x="93.03" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="373" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="383.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,965,965,961 samples, 25.59%)</title><rect x="888.1" y="389" width="301.9" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="891.08" y="399.5" >[unknown]</text>
+</g>
+<g >
+<title>git_cached_obj_decref (3,003,003 samples, 0.02%)</title><rect x="61.1" y="517" width="0.1" height="15.0" fill="rgba(241,80,47,0.65)" rx="2" ry="2" />
+<text  x="64.06" y="527.5" ></text>
+</g>
+<g >
+<title>blame_chunk (9,009,009 samples, 0.05%)</title><rect x="58.0" y="533" width="0.5" height="15.0" fill="rgba(55,125,205,0.39)" rx="2" ry="2" />
+<text  x="60.96" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="437" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="447.5" ></text>
+</g>
+<g >
+<title>hashsig_cmp_min (2,002,002 samples, 0.01%)</title><rect x="99.6" y="453" width="0.1" height="15.0" fill="rgba(55,125,205,0.54)" rx="2" ry="2" />
+<text  x="102.58" y="463.5" ></text>
+</g>
+<g >
+<title>[unknown] (390,390,390 samples, 2.01%)</title><rect x="33.6" y="533" width="23.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="36.55" y="543.5" >[..</text>
+</g>
+<g >
+<title>tree_iterator_frame_init (6,006,006 samples, 0.03%)</title><rect x="285.1" y="533" width="0.3" height="15.0" fill="rgba(241,80,47,0.77)" rx="2" ry="2" />
+<text  x="288.08" y="543.5" ></text>
+</g>
+<g >
+<title>cmd_record (2,002,002 samples, 0.01%)</title><rect x="324.5" y="453" width="0.1" height="15.0" fill="rgba(241,80,47,0.64)" rx="2" ry="2" />
+<text  x="327.52" y="463.5" ></text>
+</g>
+<g >
+<title>adler32_z (36,036,036 samples, 0.19%)</title><rect x="143.0" y="501" width="2.2" height="15.0" fill="rgba(241,80,47,0.92)" rx="2" ry="2" />
+<text  x="146.04" y="511.5" ></text>
+</g>
+<g >
+<title>git__strdup (13,013,013 samples, 0.07%)</title><rect x="74.1" y="533" width="0.8" height="15.0" fill="rgba(241,80,47,0.75)" rx="2" ry="2" />
+<text  x="77.15" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="1189.4" y="325" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="1192.39" y="335.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="41.1" y="421" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="44.10" y="431.5" ></text>
+</g>
+<g >
+<title>hashsig_cmp_min (2,002,002 samples, 0.01%)</title><rect x="99.0" y="373" width="0.1" height="15.0" fill="rgba(55,125,205,0.54)" rx="2" ry="2" />
+<text  x="101.98" y="383.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="90.1" y="501" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="93.09" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="325" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="335.5" ></text>
+</g>
+<g >
+<title>git__strntol32 (44,044,044 samples, 0.23%)</title><rect x="74.9" y="533" width="2.7" height="15.0" fill="rgba(241,80,47,0.72)" rx="2" ry="2" />
+<text  x="77.94" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (15,015,015 samples, 0.08%)</title><rect x="32.6" y="485" width="1.0" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="35.64" y="495.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="109.0" y="485" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="112.02" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="10.2" y="309" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.18" y="319.5" ></text>
+</g>
+<g >
+<title>_start (2,002,002 samples, 0.01%)</title><rect x="324.5" y="533" width="0.1" height="15.0" fill="rgba(241,80,47,0.84)" rx="2" ry="2" />
+<text  x="327.52" y="543.5" ></text>
+</g>
+<g >
+<title>pass_whole_blame (9,009,009 samples, 0.05%)</title><rect x="45.7" y="485" width="0.5" height="15.0" fill="rgba(55,125,205,0.58)" rx="2" ry="2" />
+<text  x="48.66" y="495.5" ></text>
+</g>
+<g >
+<title>git_config_list_headmap_iterate (3,003,003 samples, 0.02%)</title><rect x="91.0" y="501" width="0.2" height="15.0" fill="rgba(241,80,47,0.63)" rx="2" ry="2" />
+<text  x="94.00" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="10.8" y="53" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.79" y="63.5" ></text>
+</g>
+<g >
+<title>git_str_join (21,021,021 samples, 0.11%)</title><rect x="106.6" y="533" width="1.3" height="15.0" fill="rgba(55,125,205,0.50)" rx="2" ry="2" />
+<text  x="109.64" y="543.5" ></text>
+</g>
+<g >
+<title>git_config_list_headmap_dispose (3,003,003 samples, 0.02%)</title><rect x="90.8" y="501" width="0.2" height="15.0" fill="rgba(55,125,205,0.50)" rx="2" ry="2" />
+<text  x="93.82" y="511.5" ></text>
+</g>
+<g >
+<title>[System.Private.CoreLib.dll] (6,006,006 samples, 0.03%)</title><rect x="10.1" y="389" width="0.3" height="15.0" fill="rgba(55,125,205,0.32)" rx="2" ry="2" />
+<text  x="13.06" y="399.5" ></text>
+</g>
+<g >
+<title>[unknown] (11,011,011 samples, 0.06%)</title><rect x="10.5" y="501" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.55" y="511.5" ></text>
+</g>
+<g >
+<title>git_str_clear (2,002,002 samples, 0.01%)</title><rect x="106.0" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.31)" rx="2" ry="2" />
+<text  x="109.04" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="92.5" y="437" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="95.53" y="447.5" ></text>
+</g>
+<g >
+<title>[libcrypto.so.3] (3,003,003 samples, 0.02%)</title><rect x="158.0" y="357" width="0.2" height="15.0" fill="rgba(241,80,47,0.68)" rx="2" ry="2" />
+<text  x="161.01" y="367.5" ></text>
+</g>
+<g >
+<title>[unknown] (11,011,011 samples, 0.06%)</title><rect x="32.9" y="453" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="35.88" y="463.5" ></text>
+</g>
+<g >
+<title>[libcrypto.so.3] (3,003,003 samples, 0.02%)</title><rect x="158.0" y="373" width="0.2" height="15.0" fill="rgba(241,80,47,0.68)" rx="2" ry="2" />
+<text  x="161.01" y="383.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="261" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="271.5" ></text>
+</g>
+<g >
+<title>:5110 (7,007,007 samples, 0.04%)</title><rect x="11.5" y="549" width="0.4" height="15.0" fill="rgba(241,80,47,0.97)" rx="2" ry="2" />
+<text  x="14.52" y="559.5" ></text>
+</g>
+<g >
+<title>[unknown] (11,011,011 samples, 0.06%)</title><rect x="10.5" y="469" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.55" y="479.5" ></text>
+</g>
+<g >
+<title>free_cache_object (7,007,007 samples, 0.04%)</title><rect x="104.4" y="485" width="0.4" height="15.0" fill="rgba(55,125,205,0.60)" rx="2" ry="2" />
+<text  x="107.39" y="495.5" ></text>
+</g>
+<g >
+<title>[libcrypto.so.3] (4,004,004 samples, 0.02%)</title><rect x="158.0" y="501" width="0.3" height="15.0" fill="rgba(241,80,47,0.68)" rx="2" ry="2" />
+<text  x="161.01" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="341" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="351.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="10.2" y="229" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.18" y="239.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="421" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="431.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (6,006,006 samples, 0.03%)</title><rect x="10.1" y="533" width="0.3" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="13.06" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="293" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="303.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (8,008,008 samples, 0.04%)</title><rect x="88.0" y="501" width="0.5" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="91.02" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="501" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (8,008,008 samples, 0.04%)</title><rect x="10.7" y="181" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.73" y="191.5" ></text>
+</g>
+<g >
+<title>hashsig_heap_up (4,004,004 samples, 0.02%)</title><rect x="155.3" y="517" width="0.3" height="15.0" fill="rgba(241,80,47,0.64)" rx="2" ry="2" />
+<text  x="158.33" y="527.5" ></text>
+</g>
+<g >
+<title>sha1_compression_states (1,792,792,791 samples, 9.24%)</title><rect x="159.2" y="533" width="109.0" height="15.0" fill="rgba(241,80,47,0.92)" rx="2" ry="2" />
+<text  x="162.17" y="543.5" >sha1_compress..</text>
+</g>
+<g >
+<title>[ld-linux-x86-64.so.2] (2,002,002 samples, 0.01%)</title><rect x="14.5" y="485" width="0.1" height="15.0" fill="rgba(241,80,47,0.82)" rx="2" ry="2" />
+<text  x="17.50" y="495.5" ></text>
+</g>
+<g >
+<title>hashsig_finalize_hashes (21,021,021 samples, 0.11%)</title><rect x="98.4" y="517" width="1.3" height="15.0" fill="rgba(241,80,47,0.71)" rx="2" ry="2" />
+<text  x="101.43" y="527.5" ></text>
+</g>
+<g >
+<title>[ld-linux-x86-64.so.2] (2,002,002 samples, 0.01%)</title><rect x="14.5" y="533" width="0.1" height="15.0" fill="rgba(241,80,47,0.82)" rx="2" ry="2" />
+<text  x="17.50" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="324.3" y="485" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.28" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="389" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="399.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="92.5" y="421" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="95.53" y="431.5" ></text>
+</g>
+<g >
+<title>git__strntol64 (158,158,158 samples, 0.81%)</title><rect x="77.6" y="533" width="9.6" height="15.0" fill="rgba(55,125,205,0.20)" rx="2" ry="2" />
+<text  x="80.61" y="543.5" ></text>
+</g>
+<g >
+<title>git_hash_vec (3,003,003 samples, 0.02%)</title><rect x="94.6" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.53)" rx="2" ry="2" />
+<text  x="97.59" y="543.5" ></text>
+</g>
+<g >
+<title>git_config_list_pathmap_put (2,002,002 samples, 0.01%)</title><rect x="89.4" y="517" width="0.1" height="15.0" fill="rgba(55,125,205,0.50)" rx="2" ry="2" />
+<text  x="92.36" y="527.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (14,014,014 samples, 0.07%)</title><rect x="98.5" y="437" width="0.8" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="101.49" y="447.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="105.0" y="485" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="108.00" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (88,088,088 samples, 0.45%)</title><rect x="62.5" y="517" width="5.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="65.52" y="527.5" ></text>
+</g>
+<g >
+<title>pthread_rwlock_unlock (2,002,002 samples, 0.01%)</title><rect x="59.1" y="517" width="0.1" height="15.0" fill="rgba(55,125,205,0.40)" rx="2" ry="2" />
+<text  x="62.05" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="92.5" y="405" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="95.53" y="415.5" ></text>
+</g>
+<g >
+<title>git_str_put (7,007,007 samples, 0.04%)</title><rect x="108.3" y="517" width="0.5" height="15.0" fill="rgba(241,80,47,0.69)" rx="2" ry="2" />
+<text  x="111.35" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="357" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="367.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="98.9" y="373" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="101.85" y="383.5" ></text>
+</g>
+<g >
+<title>git__malloc (12,012,012 samples, 0.06%)</title><rect x="92.0" y="517" width="0.8" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="95.04" y="527.5" ></text>
+</g>
+<g >
+<title>git__malloc (3,003,003 samples, 0.02%)</title><rect x="42.1" y="501" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="45.13" y="511.5" ></text>
+</g>
+<g >
+<title>hashsig_cmp_max (2,002,002 samples, 0.01%)</title><rect x="100.8" y="453" width="0.1" height="15.0" fill="rgba(55,125,205,0.33)" rx="2" ry="2" />
+<text  x="103.80" y="463.5" ></text>
+</g>
+<g >
+<title>[unknown] (8,008,008 samples, 0.04%)</title><rect x="10.7" y="165" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.73" y="175.5" ></text>
+</g>
+<g >
+<title>[unknown] (8,008,008 samples, 0.04%)</title><rect x="10.7" y="197" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.73" y="207.5" ></text>
+</g>
+<g >
+<title>[libcrypto.so.3] (3,003,003 samples, 0.02%)</title><rect x="158.0" y="389" width="0.2" height="15.0" fill="rgba(241,80,47,0.68)" rx="2" ry="2" />
+<text  x="161.01" y="399.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="309" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="319.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="41.1" y="469" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="44.10" y="479.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (7,007,007 samples, 0.04%)</title><rect x="104.4" y="453" width="0.4" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="107.39" y="463.5" ></text>
+</g>
+<g >
+<title>[unknown] (6,006,006 samples, 0.03%)</title><rect x="11.6" y="325" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.58" y="335.5" ></text>
+</g>
+<g >
+<title>[unknown] (11,011,011 samples, 0.06%)</title><rect x="10.5" y="533" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.55" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="10.6" y="309" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.61" y="319.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="42.0" y="469" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="44.95" y="479.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (4,004,004 samples, 0.02%)</title><rect x="52.0" y="437" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="54.99" y="447.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (19,019,019 samples, 0.10%)</title><rect x="98.4" y="453" width="1.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="101.43" y="463.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="437" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="447.5" ></text>
+</g>
+<g >
+<title>git_tree_entry__is_tree (6,006,006 samples, 0.03%)</title><rect x="284.2" y="501" width="0.3" height="15.0" fill="rgba(55,125,205,0.43)" rx="2" ry="2" />
+<text  x="287.17" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,004,004 samples, 0.02%)</title><rect x="33.3" y="309" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="36.31" y="319.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="41.8" y="453" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="44.77" y="463.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (21,021,021 samples, 0.11%)</title><rect x="67.9" y="485" width="1.3" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="70.88" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (9,009,009 samples, 0.05%)</title><rect x="10.7" y="229" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.67" y="239.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="41.1" y="501" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="44.10" y="511.5" ></text>
+</g>
+<g >
+<title>free_lowest_entry (7,007,007 samples, 0.04%)</title><rect x="104.4" y="501" width="0.4" height="15.0" fill="rgba(55,125,205,0.56)" rx="2" ry="2" />
+<text  x="107.39" y="511.5" ></text>
+</g>
+<g >
+<title>malloc (22,022,022 samples, 0.11%)</title><rect x="156.1" y="533" width="1.4" height="15.0" fill="rgba(241,80,47,0.61)" rx="2" ry="2" />
+<text  x="159.12" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown]  (2,002,002 samples, 0.01%)</title><rect x="10.3" y="357" width="0.1" height="15.0" fill="rgba(241,80,47,0.98)" rx="2" ry="2" />
+<text  x="13.30" y="367.5" ></text>
+</g>
+<g >
+<title>[unknown] (14,014,014 samples, 0.07%)</title><rect x="1189.1" y="341" width="0.9" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="1192.15" y="351.5" ></text>
+</g>
+<g >
+<title>pool_alloc (16,016,016 samples, 0.08%)</title><rect x="51.3" y="501" width="0.9" height="15.0" fill="rgba(55,125,205,0.38)" rx="2" ry="2" />
+<text  x="54.26" y="511.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (6,006,006 samples, 0.03%)</title><rect x="41.5" y="485" width="0.4" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="44.53" y="495.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (22,022,022 samples, 0.11%)</title><rect x="99.7" y="501" width="1.3" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="102.71" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="517" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="527.5" ></text>
+</g>
+<g >
+<title>git_oid_from_raw (22,022,022 samples, 0.11%)</title><rect x="102.7" y="533" width="1.4" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="105.75" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="90.8" y="485" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="93.82" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="341" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="351.5" ></text>
+</g>
+<g >
+<title>[unknown] (11,011,011 samples, 0.06%)</title><rect x="10.5" y="421" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.55" y="431.5" ></text>
+</g>
+<g >
+<title>hashsig_heap_compare (60,060,060 samples, 0.31%)</title><rect x="94.8" y="517" width="3.6" height="15.0" fill="rgba(55,125,205,0.32)" rx="2" ry="2" />
+<text  x="97.78" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="145.9" y="389" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.90" y="399.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="373" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="383.5" ></text>
+</g>
+<g >
+<title>tree_iterator_current_frame (3,003,003 samples, 0.02%)</title><rect x="284.6" y="517" width="0.2" height="15.0" fill="rgba(55,125,205,0.55)" rx="2" ry="2" />
+<text  x="287.60" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (14,233,233,219 samples, 73.34%)</title><rect x="324.6" y="517" width="865.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.64" y="527.5" >[unknown]</text>
+</g>
+<g >
+<title>[unknown] (4,004,004 samples, 0.02%)</title><rect x="73.9" y="405" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.90" y="415.5" ></text>
+</g>
+<g >
+<title>tree_iterator_frame_init (30,030,030 samples, 0.15%)</title><rect x="54.5" y="517" width="1.9" height="15.0" fill="rgba(241,80,47,0.77)" rx="2" ry="2" />
+<text  x="57.55" y="527.5" ></text>
+</g>
+<g >
+<title>:2055 (5,005,005 samples, 0.03%)</title><rect x="11.2" y="549" width="0.3" height="15.0" fill="rgba(55,125,205,0.46)" rx="2" ry="2" />
+<text  x="14.22" y="559.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="145.9" y="357" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.90" y="367.5" ></text>
+</g>
+<g >
+<title>sha1recompress_fast_65 (26,026,026 samples, 0.13%)</title><rect x="277.7" y="501" width="1.5" height="15.0" fill="rgba(55,125,205,0.31)" rx="2" ry="2" />
+<text  x="280.66" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="501" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="511.5" ></text>
+</g>
+<g >
+<title>git_hashmap_str_hash (4,004,004 samples, 0.02%)</title><rect x="47.4" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.44)" rx="2" ry="2" />
+<text  x="50.37" y="479.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="41.4" y="485" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="44.40" y="495.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (103,103,103 samples, 0.53%)</title><rect x="33.6" y="517" width="6.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="36.55" y="527.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (10,010,010 samples, 0.05%)</title><rect x="73.2" y="453" width="0.6" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="76.23" y="463.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="145.9" y="325" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.90" y="335.5" ></text>
+</g>
+<g >
+<title>__munmap (3,003,003 samples, 0.02%)</title><rect x="57.7" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.30)" rx="2" ry="2" />
+<text  x="60.71" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="421" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="431.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="277" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="287.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (9,009,009 samples, 0.05%)</title><rect x="101.6" y="485" width="0.5" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="104.59" y="495.5" ></text>
+</g>
+<g >
+<title>git__calloc (21,021,021 samples, 0.11%)</title><rect x="67.9" y="533" width="1.3" height="15.0" fill="rgba(55,125,205,0.52)" rx="2" ry="2" />
+<text  x="70.88" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (4,004,004 samples, 0.02%)</title><rect x="100.3" y="405" width="0.3" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="103.32" y="415.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="91.2" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="94.19" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="479.5" ></text>
+</g>
+<g >
+<title>memchr@plt (3,003,003 samples, 0.02%)</title><rect x="157.5" y="533" width="0.1" height="15.0" fill="rgba(55,125,205,0.46)" rx="2" ry="2" />
+<text  x="160.46" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="245" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="255.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="41.1" y="437" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="44.10" y="447.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (12,012,012 samples, 0.06%)</title><rect x="145.3" y="501" width="0.7" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="148.29" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="57.8" y="277" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.77" y="287.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="324.3" y="517" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.28" y="527.5" ></text>
+</g>
+<g >
+<title>git_pathspec_prefix (2,002,002 samples, 0.01%)</title><rect x="50.2" y="517" width="0.1" height="15.0" fill="rgba(241,80,47,0.74)" rx="2" ry="2" />
+<text  x="53.23" y="527.5" ></text>
+</g>
+<g >
+<title>[libcoreclr.so] (6,006,006 samples, 0.03%)</title><rect x="10.1" y="405" width="0.3" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="13.06" y="415.5" ></text>
+</g>
+<g >
+<title>hashsig_heap_insert (28,028,028 samples, 0.14%)</title><rect x="153.9" y="533" width="1.7" height="15.0" fill="rgba(241,80,47,0.79)" rx="2" ry="2" />
+<text  x="156.87" y="543.5" ></text>
+</g>
+<g >
+<title>git_tree__parse_raw (141,141,141 samples, 0.73%)</title><rect x="109.4" y="533" width="8.6" height="15.0" fill="rgba(55,125,205,0.30)" rx="2" ry="2" />
+<text  x="112.38" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="10.6" y="277" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.61" y="287.5" ></text>
+</g>
+<g >
+<title>pack_entry_find (2,002,002 samples, 0.01%)</title><rect x="158.3" y="533" width="0.1" height="15.0" fill="rgba(241,80,47,0.62)" rx="2" ry="2" />
+<text  x="161.25" y="543.5" ></text>
+</g>
+<g >
+<title>[libcrypto.so.3] (3,003,003 samples, 0.02%)</title><rect x="158.0" y="405" width="0.2" height="15.0" fill="rgba(241,80,47,0.68)" rx="2" ry="2" />
+<text  x="161.01" y="415.5" ></text>
+</g>
+<g >
+<title>git__free (7,007,007 samples, 0.04%)</title><rect x="104.4" y="469" width="0.4" height="15.0" fill="rgba(241,80,47,0.81)" rx="2" ry="2" />
+<text  x="107.39" y="479.5" ></text>
+</g>
+<g >
+<title>PEM_X509_INFO_read_bio_ex (4,004,004 samples, 0.02%)</title><rect x="158.0" y="469" width="0.3" height="15.0" fill="rgba(241,80,47,0.77)" rx="2" ry="2" />
+<text  x="161.01" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="92.6" y="325" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="95.59" y="335.5" ></text>
+</g>
+<g >
+<title>git__realloc (78,078,078 samples, 0.40%)</title><rect x="69.4" y="517" width="4.7" height="15.0" fill="rgba(55,125,205,0.53)" rx="2" ry="2" />
+<text  x="72.40" y="527.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_unlock (3,003,003 samples, 0.02%)</title><rect x="158.9" y="533" width="0.1" height="15.0" fill="rgba(241,80,47,0.62)" rx="2" ry="2" />
+<text  x="161.86" y="543.5" ></text>
+</g>
+<g >
+<title>git_signature_free (2,002,002 samples, 0.01%)</title><rect x="105.9" y="533" width="0.1" height="15.0" fill="rgba(55,125,205,0.52)" rx="2" ry="2" />
+<text  x="108.91" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="533" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="543.5" ></text>
+</g>
+<g >
+<title>kworker/3:1-eve (2,002,002 samples, 0.01%)</title><rect x="324.3" y="549" width="0.1" height="15.0" fill="rgba(241,80,47,0.73)" rx="2" ry="2" />
+<text  x="327.28" y="559.5" ></text>
+</g>
+<g >
+<title>cache_get (7,007,007 samples, 0.04%)</title><rect x="105.2" y="501" width="0.4" height="15.0" fill="rgba(241,80,47,0.96)" rx="2" ry="2" />
+<text  x="108.18" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,004,004 samples, 0.02%)</title><rect x="73.9" y="453" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.90" y="463.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (22,022,022 samples, 0.11%)</title><rect x="99.7" y="485" width="1.3" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="102.71" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (44,044,044 samples, 0.23%)</title><rect x="65.2" y="373" width="2.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="68.20" y="383.5" ></text>
+</g>
+<g >
+<title>[unknown] (9,009,009 samples, 0.05%)</title><rect x="10.7" y="245" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.67" y="255.5" ></text>
+</g>
+<g >
+<title>[libcoreclr.so] (6,006,006 samples, 0.03%)</title><rect x="10.1" y="469" width="0.3" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="13.06" y="479.5" ></text>
+</g>
+<g >
+<title>free@plt (3,003,003 samples, 0.02%)</title><rect x="61.9" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.59)" rx="2" ry="2" />
+<text  x="64.91" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="92.6" y="389" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="95.59" y="399.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="405" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="415.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="92.3" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="95.34" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="501" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="511.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (12,012,012 samples, 0.06%)</title><rect x="145.3" y="485" width="0.7" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="148.29" y="495.5" ></text>
+</g>
+<g >
+<title>[ld-linux-x86-64.so.2] (2,002,002 samples, 0.01%)</title><rect x="14.5" y="501" width="0.1" height="15.0" fill="rgba(241,80,47,0.82)" rx="2" ry="2" />
+<text  x="17.50" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="92.6" y="357" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="95.59" y="367.5" ></text>
+</g>
+<g >
+<title>malloc (3,003,003 samples, 0.02%)</title><rect x="53.8" y="517" width="0.1" height="15.0" fill="rgba(241,80,47,0.61)" rx="2" ry="2" />
+<text  x="56.76" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="145.8" y="421" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.84" y="431.5" ></text>
+</g>
+<g >
+<title>git_packfile_unpack (23,023,023 samples, 0.12%)</title><rect x="104.3" y="533" width="1.4" height="15.0" fill="rgba(55,125,205,0.56)" rx="2" ry="2" />
+<text  x="107.27" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (9,009,009 samples, 0.05%)</title><rect x="101.6" y="501" width="0.5" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="104.59" y="511.5" ></text>
+</g>
+<g >
+<title>hashsig_cmp_max (2,002,002 samples, 0.01%)</title><rect x="100.9" y="469" width="0.1" height="15.0" fill="rgba(55,125,205,0.33)" rx="2" ry="2" />
+<text  x="103.92" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="48.9" y="437" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="51.95" y="447.5" ></text>
+</g>
+<g >
+<title>hashsig_add_hashes (64,064,064 samples, 0.33%)</title><rect x="146.1" y="533" width="3.9" height="15.0" fill="rgba(55,125,205,0.27)" rx="2" ry="2" />
+<text  x="149.14" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (5,005,005 samples, 0.03%)</title><rect x="98.8" y="389" width="0.3" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="101.79" y="399.5" ></text>
+</g>
+<g >
+<title>[unknown] (15,015,015 samples, 0.08%)</title><rect x="32.6" y="517" width="1.0" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="35.64" y="527.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="324.5" y="501" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="327.52" y="511.5" ></text>
+</g>
+<g >
+<title>git__malloc (12,012,012 samples, 0.06%)</title><rect x="74.2" y="517" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="77.21" y="527.5" ></text>
+</g>
+<g >
+<title>tree_iterator_frame_pop (2,002,002 samples, 0.01%)</title><rect x="285.4" y="533" width="0.2" height="15.0" fill="rgba(241,80,47,0.81)" rx="2" ry="2" />
+<text  x="288.45" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="197" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="207.5" ></text>
+</g>
+<g >
+<title>git_commit__free (8,008,008 samples, 0.04%)</title><rect x="88.0" y="533" width="0.5" height="15.0" fill="rgba(241,80,47,0.71)" rx="2" ry="2" />
+<text  x="91.02" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="309" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="319.5" ></text>
+</g>
+<g >
+<title>nth_packed_object_offset_locked (5,005,005 samples, 0.03%)</title><rect x="54.0" y="501" width="0.3" height="15.0" fill="rgba(241,80,47,0.89)" rx="2" ry="2" />
+<text  x="57.00" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="142.9" y="421" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="145.92" y="431.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (8,008,008 samples, 0.04%)</title><rect x="88.0" y="517" width="0.5" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="91.02" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="229" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="239.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="74.0" y="325" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.96" y="335.5" ></text>
+</g>
+<g >
+<title>git_config_list_add_string (14,014,014 samples, 0.07%)</title><rect x="88.6" y="533" width="0.9" height="15.0" fill="rgba(55,125,205,0.54)" rx="2" ry="2" />
+<text  x="91.63" y="543.5" ></text>
+</g>
+<g >
+<title>chronyd (2,002,002 samples, 0.01%)</title><rect x="12.1" y="549" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="559.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="10.2" y="261" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.18" y="271.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="105.0" y="501" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="108.00" y="511.5" ></text>
+</g>
+<g >
+<title>iterator_has_started (24,024,024 samples, 0.12%)</title><rect x="281.8" y="517" width="1.5" height="15.0" fill="rgba(241,80,47,0.85)" rx="2" ry="2" />
+<text  x="284.80" y="527.5" ></text>
+</g>
+<g >
+<title>[libcoreclr.so] (6,006,006 samples, 0.03%)</title><rect x="10.1" y="437" width="0.3" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="13.06" y="447.5" ></text>
+</g>
+<g >
+<title>hashsig_heap_sort (21,021,021 samples, 0.11%)</title><rect x="98.4" y="501" width="1.3" height="15.0" fill="rgba(55,125,205,0.38)" rx="2" ry="2" />
+<text  x="101.43" y="511.5" ></text>
+</g>
+<g >
+<title>realloc (4,004,004 samples, 0.02%)</title><rect x="41.9" y="485" width="0.2" height="15.0" fill="rgba(241,80,47,0.86)" rx="2" ry="2" />
+<text  x="44.89" y="495.5" ></text>
+</g>
+<g >
+<title>git__realloc (10,010,010 samples, 0.05%)</title><rect x="41.5" y="501" width="0.6" height="15.0" fill="rgba(55,125,205,0.53)" rx="2" ry="2" />
+<text  x="44.53" y="511.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (21,021,021 samples, 0.11%)</title><rect x="67.9" y="501" width="1.3" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="70.88" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="437" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="447.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="48.8" y="469" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="51.83" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="145.8" y="405" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.84" y="415.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="10.2" y="293" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.18" y="303.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,004,004 samples, 0.02%)</title><rect x="73.9" y="357" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.90" y="367.5" ></text>
+</g>
+<g >
+<title>__sched_yield (3,003,003 samples, 0.02%)</title><rect x="10.1" y="341" width="0.2" height="15.0" fill="rgba(55,125,205,0.34)" rx="2" ry="2" />
+<text  x="13.12" y="351.5" ></text>
+</g>
+<g >
+<title>find_origin (51,051,051 samples, 0.26%)</title><rect x="42.6" y="485" width="3.1" height="15.0" fill="rgba(55,125,205,0.44)" rx="2" ry="2" />
+<text  x="45.56" y="495.5" ></text>
+</g>
+<g >
+<title>main (2,002,002 samples, 0.01%)</title><rect x="324.5" y="485" width="0.1" height="15.0" fill="rgba(241,80,47,0.82)" rx="2" ry="2" />
+<text  x="327.52" y="495.5" ></text>
+</g>
+<g >
+<title>git_config_list_append (5,005,005 samples, 0.03%)</title><rect x="89.5" y="533" width="0.3" height="15.0" fill="rgba(55,125,205,0.26)" rx="2" ry="2" />
+<text  x="92.48" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="48.8" y="501" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="51.83" y="511.5" ></text>
+</g>
+<g >
+<title>stdalloc__malloc (2,002,002 samples, 0.01%)</title><rect x="279.5" y="533" width="0.2" height="15.0" fill="rgba(241,80,47,0.71)" rx="2" ry="2" />
+<text  x="282.55" y="543.5" ></text>
+</g>
+<g >
+<title>git__prefixcmp (4,004,004 samples, 0.02%)</title><rect x="69.2" y="533" width="0.2" height="15.0" fill="rgba(241,80,47,0.94)" rx="2" ry="2" />
+<text  x="72.16" y="543.5" ></text>
+</g>
+<g >
+<title>hdr_sz (2,002,002 samples, 0.01%)</title><rect x="155.6" y="533" width="0.1" height="15.0" fill="rgba(55,125,205,0.35)" rx="2" ry="2" />
+<text  x="158.58" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="109.0" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="112.02" y="479.5" ></text>
+</g>
+<g >
+<title>__ctype_b_loc@plt (6,006,006 samples, 0.03%)</title><rect x="57.3" y="533" width="0.4" height="15.0" fill="rgba(241,80,47,0.78)" rx="2" ry="2" />
+<text  x="60.35" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="421" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="431.5" ></text>
+</g>
+<g >
+<title>hashsig_cmp_min (4,004,004 samples, 0.02%)</title><rect x="99.3" y="437" width="0.3" height="15.0" fill="rgba(55,125,205,0.54)" rx="2" ry="2" />
+<text  x="102.34" y="447.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="165" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="175.5" ></text>
+</g>
+<g >
+<title>.NET_TP_Worker (6,006,006 samples, 0.03%)</title><rect x="10.1" y="549" width="0.3" height="15.0" fill="rgba(241,80,47,0.79)" rx="2" ry="2" />
+<text  x="13.06" y="559.5" ></text>
+</g>
+<g >
+<title>perf (3,003,003 samples, 0.02%)</title><rect x="324.5" y="549" width="0.1" height="15.0" fill="rgba(241,80,47,0.80)" rx="2" ry="2" />
+<text  x="327.46" y="559.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="48.9" y="373" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="51.95" y="383.5" ></text>
+</g>
+<g >
+<title>maybe_modified (12,012,012 samples, 0.06%)</title><rect x="93.1" y="501" width="0.7" height="15.0" fill="rgba(55,125,205,0.45)" rx="2" ry="2" />
+<text  x="96.07" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,004,004 samples, 0.02%)</title><rect x="73.9" y="389" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.90" y="399.5" ></text>
+</g>
+<g >
+<title>git_blame__like_git (74,074,074 samples, 0.38%)</title><rect x="42.4" y="517" width="4.5" height="15.0" fill="rgba(241,80,47,0.75)" rx="2" ry="2" />
+<text  x="45.44" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="142.9" y="437" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="145.92" y="447.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="10.6" y="293" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.61" y="303.5" ></text>
+</g>
+<g >
+<title>config_file_iterator (3,003,003 samples, 0.02%)</title><rect x="61.4" y="533" width="0.1" height="15.0" fill="rgba(241,80,47,0.65)" rx="2" ry="2" />
+<text  x="64.37" y="543.5" ></text>
+</g>
+<g >
+<title>odb_read_1 (4,004,004 samples, 0.02%)</title><rect x="157.6" y="533" width="0.3" height="15.0" fill="rgba(55,125,205,0.31)" rx="2" ry="2" />
+<text  x="160.64" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="69.0" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="71.97" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="293" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="303.5" ></text>
+</g>
+<g >
+<title>git_config_list_pathmap__put_idx (2,002,002 samples, 0.01%)</title><rect x="89.4" y="501" width="0.1" height="15.0" fill="rgba(241,80,47,0.87)" rx="2" ry="2" />
+<text  x="92.36" y="511.5" ></text>
+</g>
+<g >
+<title>git_delta_apply (16,016,016 samples, 0.08%)</title><rect x="91.8" y="533" width="1.0" height="15.0" fill="rgba(55,125,205,0.41)" rx="2" ry="2" />
+<text  x="94.79" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="181" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="191.5" ></text>
+</g>
+<g >
+<title>handle_matched_item (12,012,012 samples, 0.06%)</title><rect x="93.1" y="517" width="0.7" height="15.0" fill="rgba(55,125,205,0.23)" rx="2" ry="2" />
+<text  x="96.07" y="527.5" ></text>
+</g>
+<g >
+<title>git_oid_cpy (3,003,003 samples, 0.02%)</title><rect x="102.2" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.23)" rx="2" ry="2" />
+<text  x="105.20" y="543.5" ></text>
+</g>
+<g >
+<title>git_config_list_get (4,004,004 samples, 0.02%)</title><rect x="40.2" y="501" width="0.3" height="15.0" fill="rgba(55,125,205,0.51)" rx="2" ry="2" />
+<text  x="43.25" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (77,077,077 samples, 0.40%)</title><rect x="63.2" y="453" width="4.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="66.19" y="463.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="52.1" y="421" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="55.11" y="431.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="100.4" y="389" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="103.38" y="399.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="74.0" y="341" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.96" y="351.5" ></text>
+</g>
+<g >
+<title>stdalloc__free (4,004,004 samples, 0.02%)</title><rect x="279.3" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.43)" rx="2" ry="2" />
+<text  x="282.30" y="543.5" ></text>
+</g>
+<g >
+<title>git__malloc (4,004,004 samples, 0.02%)</title><rect x="52.0" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="54.99" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="145.8" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.84" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="105.1" y="437" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="108.06" y="447.5" ></text>
+</g>
+<g >
+<title>cfree (26,026,026 samples, 0.13%)</title><rect x="59.4" y="533" width="1.6" height="15.0" fill="rgba(55,125,205,0.50)" rx="2" ry="2" />
+<text  x="62.42" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="421" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="431.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="41.2" y="389" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="44.22" y="399.5" ></text>
+</g>
+<g >
+<title>qsort_r (21,021,021 samples, 0.11%)</title><rect x="98.4" y="485" width="1.3" height="15.0" fill="rgba(241,80,47,0.72)" rx="2" ry="2" />
+<text  x="101.43" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="53" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="63.5" ></text>
+</g>
+<g >
+<title>[unknown] (14,233,233,219 samples, 73.34%)</title><rect x="324.6" y="485" width="865.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.64" y="495.5" >[unknown]</text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="10.6" y="261" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.61" y="271.5" ></text>
+</g>
+<g >
+<title>SSL_CTX_new_ex (2,002,002 samples, 0.01%)</title><rect x="157.9" y="517" width="0.1" height="15.0" fill="rgba(55,125,205,0.21)" rx="2" ry="2" />
+<text  x="160.89" y="527.5" ></text>
+</g>
+<g >
+<title>[ld-linux-x86-64.so.2] (2,002,002 samples, 0.01%)</title><rect x="14.5" y="469" width="0.1" height="15.0" fill="rgba(241,80,47,0.82)" rx="2" ry="2" />
+<text  x="17.50" y="479.5" ></text>
+</g>
+<g >
+<title>sha1recompress_fast_58 (81,081,081 samples, 0.42%)</title><rect x="272.7" y="501" width="5.0" height="15.0" fill="rgba(241,80,47,0.90)" rx="2" ry="2" />
+<text  x="275.73" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,965,965,961 samples, 25.59%)</title><rect x="888.1" y="405" width="301.9" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="891.08" y="415.5" >[unknown]</text>
+</g>
+<g >
+<title>git_vector_insert (15,015,015 samples, 0.08%)</title><rect x="52.7" y="517" width="0.9" height="15.0" fill="rgba(55,125,205,0.38)" rx="2" ry="2" />
+<text  x="55.72" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="485" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="405" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="415.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="41.3" y="357" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="44.28" y="367.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="91.2" y="453" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="94.25" y="463.5" ></text>
+</g>
+<g >
+<title>tree_iterator_set_current (5,005,005 samples, 0.03%)</title><rect x="284.8" y="517" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="287.78" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="437" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="447.5" ></text>
+</g>
+<g >
+<title>parse_mode (82,082,082 samples, 0.42%)</title><rect x="113.0" y="517" width="5.0" height="15.0" fill="rgba(241,80,47,0.89)" rx="2" ry="2" />
+<text  x="115.97" y="527.5" ></text>
+</g>
+<g >
+<title>git_hashmap_str_hash (2,002,002 samples, 0.01%)</title><rect x="89.4" y="485" width="0.1" height="15.0" fill="rgba(55,125,205,0.44)" rx="2" ry="2" />
+<text  x="92.36" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (14,233,233,219 samples, 73.34%)</title><rect x="324.6" y="453" width="865.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.64" y="463.5" >[unknown]</text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="91.2" y="485" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="94.19" y="495.5" ></text>
+</g>
+<g >
+<title>xdl_cha_alloc (2,002,002 samples, 0.01%)</title><rect x="56.4" y="517" width="0.1" height="15.0" fill="rgba(241,80,47,0.93)" rx="2" ry="2" />
+<text  x="59.37" y="527.5" ></text>
+</g>
+<g >
+<title>git_oid_from_prefix (3,003,003 samples, 0.02%)</title><rect x="102.6" y="533" width="0.1" height="15.0" fill="rgba(241,80,47,0.87)" rx="2" ry="2" />
+<text  x="105.57" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="543.5" ></text>
+</g>
+<g >
+<title>ASN1_item_d2i_ex (3,003,003 samples, 0.02%)</title><rect x="158.0" y="453" width="0.2" height="15.0" fill="rgba(241,80,47,0.71)" rx="2" ry="2" />
+<text  x="161.01" y="463.5" ></text>
+</g>
+<g >
+<title>realloc (77,077,077 samples, 0.40%)</title><rect x="69.5" y="501" width="4.6" height="15.0" fill="rgba(241,80,47,0.86)" rx="2" ry="2" />
+<text  x="72.46" y="511.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (73,073,073 samples, 0.38%)</title><rect x="69.7" y="485" width="4.4" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="72.70" y="495.5" ></text>
+</g>
+<g >
+<title>[libcoreclr.so] (6,006,006 samples, 0.03%)</title><rect x="10.1" y="485" width="0.3" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="13.06" y="495.5" ></text>
+</g>
+<g >
+<title>cache_store (4,004,004 samples, 0.02%)</title><rect x="59.2" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.47)" rx="2" ry="2" />
+<text  x="62.17" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="142.9" y="469" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="145.92" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="453" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="463.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="102.0" y="469" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="105.02" y="479.5" ></text>
+</g>
+<g >
+<title>git_mwindow_open (4,004,004 samples, 0.02%)</title><rect x="48.1" y="517" width="0.2" height="15.0" fill="rgba(241,80,47,0.86)" rx="2" ry="2" />
+<text  x="51.10" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="10.2" y="277" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.18" y="287.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="42.0" y="453" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="44.95" y="463.5" ></text>
+</g>
+<g >
+<title>alloc_size (15,015,015 samples, 0.08%)</title><rect x="50.3" y="501" width="1.0" height="15.0" fill="rgba(55,125,205,0.27)" rx="2" ry="2" />
+<text  x="53.35" y="511.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (10,010,010 samples, 0.05%)</title><rect x="100.1" y="437" width="0.6" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="103.07" y="447.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="33.1" y="373" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="36.13" y="383.5" ></text>
+</g>
+<g >
+<title>[unknown]  (2,002,002 samples, 0.01%)</title><rect x="10.3" y="341" width="0.1" height="15.0" fill="rgba(241,80,47,0.98)" rx="2" ry="2" />
+<text  x="13.30" y="351.5" ></text>
+</g>
+<g >
+<title>swapper (14,233,233,219 samples, 73.34%)</title><rect x="324.6" y="549" width="865.4" height="15.0" fill="rgba(241,80,47,0.75)" rx="2" ry="2" />
+<text  x="327.64" y="559.5" >swapper</text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="469" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="479.5" ></text>
+</g>
+<g >
+<title>git_config_list_headmap_get (5,005,005 samples, 0.03%)</title><rect x="89.5" y="517" width="0.3" height="15.0" fill="rgba(55,125,205,0.27)" rx="2" ry="2" />
+<text  x="92.48" y="527.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (18,018,018 samples, 0.09%)</title><rect x="99.8" y="469" width="1.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="102.83" y="479.5" ></text>
+</g>
+<g >
+<title>git_vector_dispose (2,002,002 samples, 0.01%)</title><rect x="118.0" y="533" width="0.1" height="15.0" fill="rgba(241,80,47,0.65)" rx="2" ry="2" />
+<text  x="120.96" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="90.1" y="485" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="93.09" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="105.1" y="469" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="108.06" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="501" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="48.9" y="421" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="51.95" y="431.5" ></text>
+</g>
+<g >
+<title>diff_pathspec_match (2,002,002 samples, 0.01%)</title><rect x="93.7" y="485" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="96.68" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="10.2" y="245" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.18" y="255.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="373" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="383.5" ></text>
+</g>
+<g >
+<title>[unknown] (78,078,078 samples, 0.40%)</title><rect x="63.1" y="485" width="4.8" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="66.13" y="495.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (6,006,006 samples, 0.03%)</title><rect x="41.5" y="469" width="0.4" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="44.53" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="92.6" y="341" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="95.59" y="351.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="90.8" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="93.82" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="10.6" y="373" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.61" y="383.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="145.8" y="437" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.84" y="447.5" ></text>
+</g>
+<g >
+<title>cache_get (11,011,011 samples, 0.06%)</title><rect x="58.5" y="533" width="0.7" height="15.0" fill="rgba(241,80,47,0.96)" rx="2" ry="2" />
+<text  x="61.50" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.8" y="277" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.76" y="287.5" ></text>
+</g>
+<g >
+<title>git_error_clear (2,002,002 samples, 0.01%)</title><rect x="94.2" y="533" width="0.1" height="15.0" fill="rgba(55,125,205,0.31)" rx="2" ry="2" />
+<text  x="97.17" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="517" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="527.5" ></text>
+</g>
+<g >
+<title>git_config_list_dup (3,003,003 samples, 0.02%)</title><rect x="89.8" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.38)" rx="2" ry="2" />
+<text  x="92.79" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="48.9" y="453" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="51.95" y="463.5" ></text>
+</g>
+<g >
+<title>pass_blame (7,007,007 samples, 0.04%)</title><rect x="87.2" y="517" width="0.5" height="15.0" fill="rgba(241,80,47,0.92)" rx="2" ry="2" />
+<text  x="90.23" y="527.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (29,029,029 samples, 0.15%)</title><rect x="72.1" y="469" width="1.8" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="75.14" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (9,009,009 samples, 0.05%)</title><rect x="1189.5" y="293" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="1192.45" y="303.5" ></text>
+</g>
+<g >
+<title>[unknown] (11,011,011 samples, 0.06%)</title><rect x="10.5" y="517" width="0.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.55" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (10,010,010 samples, 0.05%)</title><rect x="10.6" y="405" width="0.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.61" y="415.5" ></text>
+</g>
+<g >
+<title>pack_dependency_chain (7,007,007 samples, 0.04%)</title><rect x="105.2" y="517" width="0.4" height="15.0" fill="rgba(55,125,205,0.33)" rx="2" ry="2" />
+<text  x="108.18" y="527.5" ></text>
+</g>
+<g >
+<title>[libcoreclr.so] (4,004,004 samples, 0.02%)</title><rect x="10.1" y="357" width="0.2" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="13.06" y="367.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="421" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="431.5" ></text>
+</g>
+<g >
+<title>git_cache_oidmap__resize (2,002,002 samples, 0.01%)</title><rect x="87.7" y="533" width="0.1" height="15.0" fill="rgba(241,80,47,0.75)" rx="2" ry="2" />
+<text  x="90.66" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="1189.9" y="261" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="1192.88" y="271.5" ></text>
+</g>
+<g >
+<title>git2 (5,131,131,126 samples, 26.44%)</title><rect x="12.3" y="549" width="311.9" height="15.0" fill="rgba(241,80,47,0.88)" rx="2" ry="2" />
+<text  x="15.25" y="559.5" >git2</text>
+</g>
+<g >
+<title>[unknown] (4,004,004 samples, 0.02%)</title><rect x="73.9" y="437" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.90" y="447.5" ></text>
+</g>
+<g >
+<title>[unknown] (6,006,006 samples, 0.03%)</title><rect x="10.9" y="37" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.85" y="47.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="57.7" y="405" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="60.71" y="415.5" ></text>
+</g>
+<g >
+<title>[unknown] (8,008,008 samples, 0.04%)</title><rect x="10.7" y="117" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.73" y="127.5" ></text>
+</g>
+<g >
+<title>[unknown] (14,231,231,217 samples, 73.33%)</title><rect x="324.8" y="421" width="865.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.76" y="431.5" >[unknown]</text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="33.1" y="405" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="36.13" y="415.5" ></text>
+</g>
+<g >
+<title>[unknown] (8,008,008 samples, 0.04%)</title><rect x="10.7" y="69" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.73" y="79.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="485" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="495.5" ></text>
+</g>
+<g >
+<title>git_tree_entry__is_tree (3,003,003 samples, 0.02%)</title><rect x="281.6" y="517" width="0.2" height="15.0" fill="rgba(55,125,205,0.43)" rx="2" ry="2" />
+<text  x="284.61" y="527.5" ></text>
+</g>
+<g >
+<title>strlen@plt (2,002,002 samples, 0.01%)</title><rect x="279.7" y="533" width="0.1" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="282.73" y="543.5" ></text>
+</g>
+<g >
+<title>git__calloc (2,002,002 samples, 0.01%)</title><rect x="41.4" y="517" width="0.1" height="15.0" fill="rgba(55,125,205,0.52)" rx="2" ry="2" />
+<text  x="44.40" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="39.8" y="501" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="42.82" y="511.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (10,010,010 samples, 0.05%)</title><rect x="74.3" y="485" width="0.6" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="77.33" y="495.5" ></text>
+</g>
+<g >
+<title>X509_load_cert_crl_file_ex (4,004,004 samples, 0.02%)</title><rect x="158.0" y="485" width="0.3" height="15.0" fill="rgba(241,80,47,0.96)" rx="2" ry="2" />
+<text  x="161.01" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown]  (6,006,006 samples, 0.03%)</title><rect x="10.1" y="373" width="0.3" height="15.0" fill="rgba(241,80,47,0.98)" rx="2" ry="2" />
+<text  x="13.06" y="383.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="325" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="335.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="533" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (12,012,012 samples, 0.06%)</title><rect x="92.0" y="501" width="0.8" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="95.04" y="511.5" ></text>
+</g>
+<g >
+<title>tree_iterator_compute_path (21,021,021 samples, 0.11%)</title><rect x="283.3" y="517" width="1.2" height="15.0" fill="rgba(55,125,205,0.48)" rx="2" ry="2" />
+<text  x="286.26" y="527.5" ></text>
+</g>
+<g >
+<title>git_config_list_pathmap__idx (10,010,010 samples, 0.05%)</title><rect x="88.8" y="501" width="0.6" height="15.0" fill="rgba(241,80,47,0.75)" rx="2" ry="2" />
+<text  x="91.75" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="145.9" y="277" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.90" y="287.5" ></text>
+</g>
+<g >
+<title>inflate (443,443,443 samples, 2.28%)</title><rect x="118.3" y="517" width="26.9" height="15.0" fill="rgba(241,80,47,0.75)" rx="2" ry="2" />
+<text  x="121.27" y="527.5" >i..</text>
+</g>
+<g >
+<title>snprintf (9,009,009 samples, 0.05%)</title><rect x="101.6" y="517" width="0.5" height="15.0" fill="rgba(241,80,47,0.97)" rx="2" ry="2" />
+<text  x="104.59" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="453" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="463.5" ></text>
+</g>
+<g >
+<title>git_hashsig_compare (60,060,060 samples, 0.31%)</title><rect x="94.8" y="533" width="3.6" height="15.0" fill="rgba(241,80,47,0.82)" rx="2" ry="2" />
+<text  x="97.78" y="543.5" ></text>
+</g>
+<g >
+<title>config_file_refresh (2,002,002 samples, 0.01%)</title><rect x="61.5" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.56)" rx="2" ry="2" />
+<text  x="64.55" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="108.8" y="501" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="111.84" y="511.5" ></text>
+</g>
+<g >
+<title>config_list_free (24,024,024 samples, 0.12%)</title><rect x="90.0" y="517" width="1.5" height="15.0" fill="rgba(241,80,47,0.89)" rx="2" ry="2" />
+<text  x="93.03" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="74.0" y="309" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.96" y="319.5" ></text>
+</g>
+<g >
+<title>git_object_id (6,006,006 samples, 0.03%)</title><rect x="48.3" y="517" width="0.4" height="15.0" fill="rgba(241,80,47,0.80)" rx="2" ry="2" />
+<text  x="51.34" y="527.5" ></text>
+</g>
+<g >
+<title>git_cached_obj_decref (3,003,003 samples, 0.02%)</title><rect x="87.8" y="533" width="0.2" height="15.0" fill="rgba(241,80,47,0.65)" rx="2" ry="2" />
+<text  x="90.84" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (14,233,233,219 samples, 73.34%)</title><rect x="324.6" y="533" width="865.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.64" y="543.5" >[unknown]</text>
+</g>
+<g >
+<title>hashsig_cmp_max (15,015,015 samples, 0.08%)</title><rect x="150.0" y="533" width="1.0" height="15.0" fill="rgba(55,125,205,0.33)" rx="2" ry="2" />
+<text  x="153.04" y="543.5" ></text>
+</g>
+<g >
+<title>git_zstream_init (15,015,015 samples, 0.08%)</title><rect x="145.2" y="533" width="0.9" height="15.0" fill="rgba(55,125,205,0.55)" rx="2" ry="2" />
+<text  x="148.23" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (71,071,071 samples, 0.37%)</title><rect x="63.6" y="421" width="4.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="66.56" y="431.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="48.8" y="485" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="51.83" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.1" y="373" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.13" y="383.5" ></text>
+</g>
+<g >
+<title>handle_internal_command (2,002,002 samples, 0.01%)</title><rect x="324.5" y="469" width="0.1" height="15.0" fill="rgba(55,125,205,0.46)" rx="2" ry="2" />
+<text  x="327.52" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,964,964,960 samples, 25.58%)</title><rect x="888.1" y="373" width="301.9" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="891.14" y="383.5" >[unknown]</text>
+</g>
+<g >
+<title>hashsig_cmp_min (2,002,002 samples, 0.01%)</title><rect x="99.2" y="405" width="0.1" height="15.0" fill="rgba(55,125,205,0.54)" rx="2" ry="2" />
+<text  x="102.16" y="415.5" ></text>
+</g>
+<g >
+<title>[libz.so.1.3.1] (334,334,334 samples, 1.72%)</title><rect x="122.7" y="501" width="20.3" height="15.0" fill="rgba(55,125,205,0.39)" rx="2" ry="2" />
+<text  x="125.71" y="511.5" ></text>
+</g>
+<g >
+<title>git_pack_offsetmap__idx (7,007,007 samples, 0.04%)</title><rect x="105.2" y="469" width="0.4" height="15.0" fill="rgba(241,80,47,0.95)" rx="2" ry="2" />
+<text  x="108.18" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="389" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="399.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,004,004 samples, 0.02%)</title><rect x="73.9" y="469" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.90" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="149" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="159.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.3" y="85" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.34" y="95.5" ></text>
+</g>
+<g >
+<title>git_config_list_headmap__resize (2,002,002 samples, 0.01%)</title><rect x="91.5" y="533" width="0.1" height="15.0" fill="rgba(55,125,205,0.32)" rx="2" ry="2" />
+<text  x="94.49" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (10,010,010 samples, 0.05%)</title><rect x="98.7" y="421" width="0.6" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="101.67" y="431.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (311,311,311 samples, 1.60%)</title><rect x="14.6" y="533" width="19.0" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="17.63" y="543.5" ></text>
+</g>
+<g >
+<title>git_config_list_headmap__idx (4,004,004 samples, 0.02%)</title><rect x="40.2" y="469" width="0.3" height="15.0" fill="rgba(55,125,205,0.34)" rx="2" ry="2" />
+<text  x="43.25" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="341" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="351.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="357" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="367.5" ></text>
+</g>
+<g >
+<title>git_config_list_headmap__idx (5,005,005 samples, 0.03%)</title><rect x="89.5" y="501" width="0.3" height="15.0" fill="rgba(55,125,205,0.34)" rx="2" ry="2" />
+<text  x="92.48" y="511.5" ></text>
+</g>
+<g >
+<title>git_vector_dispose_deep (5,005,005 samples, 0.03%)</title><rect x="52.4" y="517" width="0.3" height="15.0" fill="rgba(241,80,47,0.84)" rx="2" ry="2" />
+<text  x="55.36" y="527.5" ></text>
+</g>
+<g >
+<title>git_object_lookup_prefix (2,002,002 samples, 0.01%)</title><rect x="101.4" y="533" width="0.1" height="15.0" fill="rgba(55,125,205,0.54)" rx="2" ry="2" />
+<text  x="104.41" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="118.0" y="501" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="120.96" y="511.5" ></text>
+</g>
+<g >
+<title>git_config_list_pathmap_get (10,010,010 samples, 0.05%)</title><rect x="88.8" y="517" width="0.6" height="15.0" fill="rgba(241,80,47,0.68)" rx="2" ry="2" />
+<text  x="91.75" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,004,004 samples, 0.02%)</title><rect x="11.7" y="293" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.70" y="303.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="453" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="463.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="106.4" y="501" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="109.40" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="12.0" y="325" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="15.01" y="335.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="517" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (8,008,008 samples, 0.04%)</title><rect x="10.7" y="101" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.73" y="111.5" ></text>
+</g>
+<g >
+<title>git_zstream_get_output_chunk (446,446,446 samples, 2.30%)</title><rect x="118.1" y="533" width="27.1" height="15.0" fill="rgba(55,125,205,0.58)" rx="2" ry="2" />
+<text  x="121.09" y="543.5" >g..</text>
+</g>
+<g >
+<title>git_cache_oidmap__idx (5,005,005 samples, 0.03%)</title><rect x="58.7" y="501" width="0.3" height="15.0" fill="rgba(241,80,47,0.77)" rx="2" ry="2" />
+<text  x="61.69" y="511.5" ></text>
+</g>
+<g >
+<title>git_object__from_odb_object (2,002,002 samples, 0.01%)</title><rect x="101.1" y="533" width="0.1" height="15.0" fill="rgba(241,80,47,0.71)" rx="2" ry="2" />
+<text  x="104.11" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="1189.9" y="277" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="1192.88" y="287.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="105.1" y="453" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="108.06" y="463.5" ></text>
+</g>
+<g >
+<title>git_pool_strndup (2,002,002 samples, 0.01%)</title><rect x="105.7" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="108.73" y="543.5" ></text>
+</g>
+<g >
+<title>same_suspect (5,005,005 samples, 0.03%)</title><rect x="45.9" y="469" width="0.3" height="15.0" fill="rgba(55,125,205,0.40)" rx="2" ry="2" />
+<text  x="48.91" y="479.5" ></text>
+</g>
+<g >
+<title>openssl_init (6,006,006 samples, 0.03%)</title><rect x="157.9" y="533" width="0.4" height="15.0" fill="rgba(241,80,47,0.86)" rx="2" ry="2" />
+<text  x="160.89" y="543.5" ></text>
+</g>
+<g >
+<title>git_str_puts (13,013,013 samples, 0.07%)</title><rect x="108.0" y="533" width="0.8" height="15.0" fill="rgba(241,80,47,0.81)" rx="2" ry="2" />
+<text  x="110.98" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="48.9" y="405" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="51.95" y="415.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="501" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="511.5" ></text>
+</g>
+<g >
+<title>git_hashmap_str_hash (2,002,002 samples, 0.01%)</title><rect x="89.7" y="485" width="0.1" height="15.0" fill="rgba(55,125,205,0.44)" rx="2" ry="2" />
+<text  x="92.66" y="495.5" ></text>
+</g>
+<g >
+<title>git_str_try_grow (7,007,007 samples, 0.04%)</title><rect x="108.8" y="533" width="0.4" height="15.0" fill="rgba(241,80,47,0.85)" rx="2" ry="2" />
+<text  x="111.77" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="389" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="399.5" ></text>
+</g>
+<g >
+<title>git__reallocarray (78,078,078 samples, 0.40%)</title><rect x="69.4" y="533" width="4.7" height="15.0" fill="rgba(55,125,205,0.41)" rx="2" ry="2" />
+<text  x="72.40" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="324.3" y="389" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.28" y="399.5" ></text>
+</g>
+<g >
+<title>git_odb__format_object_header (9,009,009 samples, 0.05%)</title><rect x="101.6" y="533" width="0.5" height="15.0" fill="rgba(241,80,47,0.95)" rx="2" ry="2" />
+<text  x="104.59" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (76,076,076 samples, 0.39%)</title><rect x="63.3" y="437" width="4.6" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="66.25" y="447.5" ></text>
+</g>
+<g >
+<title>[unknown] (14,233,233,219 samples, 73.34%)</title><rect x="324.6" y="469" width="865.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.64" y="479.5" >[unknown]</text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="341" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="351.5" ></text>
+</g>
+<g >
+<title>[libcrypto.so.3] (3,003,003 samples, 0.02%)</title><rect x="158.0" y="421" width="0.2" height="15.0" fill="rgba(241,80,47,0.68)" rx="2" ry="2" />
+<text  x="161.01" y="431.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.9" y="357" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.95" y="367.5" ></text>
+</g>
+<g >
+<title>git_str_init (2,002,002 samples, 0.01%)</title><rect x="106.5" y="517" width="0.1" height="15.0" fill="rgba(241,80,47,0.89)" rx="2" ry="2" />
+<text  x="109.52" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="142.9" y="453" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="145.92" y="463.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="469" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="479.5" ></text>
+</g>
+<g >
+<title>clear_cache (4,004,004 samples, 0.02%)</title><rect x="61.0" y="533" width="0.2" height="15.0" fill="rgba(55,125,205,0.40)" rx="2" ry="2" />
+<text  x="64.00" y="543.5" ></text>
+</g>
+<g >
+<title>git_blame__get_origin (51,051,051 samples, 0.26%)</title><rect x="42.6" y="469" width="3.1" height="15.0" fill="rgba(241,80,47,0.90)" rx="2" ry="2" />
+<text  x="45.56" y="479.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="11.8" y="261" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.76" y="271.5" ></text>
+</g>
+<g >
+<title>[unknown] (14,233,233,219 samples, 73.34%)</title><rect x="324.6" y="501" width="865.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.64" y="511.5" >[unknown]</text>
+</g>
+<g >
+<title>git_config_list_headmap_get (4,004,004 samples, 0.02%)</title><rect x="40.2" y="485" width="0.3" height="15.0" fill="rgba(55,125,205,0.27)" rx="2" ry="2" />
+<text  x="43.25" y="495.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (21,021,021 samples, 0.11%)</title><rect x="98.4" y="469" width="1.3" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="101.43" y="479.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="42.1" y="485" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="45.13" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="145.9" y="373" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.90" y="383.5" ></text>
+</g>
+<g >
+<title>[unknown] (8,008,008 samples, 0.04%)</title><rect x="10.7" y="133" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.73" y="143.5" ></text>
+</g>
+<g >
+<title>git__malloc (2,002,002 samples, 0.01%)</title><rect x="41.4" y="501" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="44.40" y="511.5" ></text>
+</g>
+<g >
+<title>find_last_in_target (7,007,007 samples, 0.04%)</title><rect x="87.2" y="485" width="0.5" height="15.0" fill="rgba(241,80,47,0.82)" rx="2" ry="2" />
+<text  x="90.23" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (67,067,067 samples, 0.35%)</title><rect x="63.8" y="405" width="4.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="66.80" y="415.5" ></text>
+</g>
+<g >
+<title>[unknown] (9,009,009 samples, 0.05%)</title><rect x="10.7" y="213" width="0.5" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="13.67" y="223.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="145.9" y="293" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.90" y="303.5" ></text>
+</g>
+<g >
+<title>[unknown] (3,003,003 samples, 0.02%)</title><rect x="145.8" y="453" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.84" y="463.5" ></text>
+</g>
+<g >
+<title>SHA1DCUpdate (36,036,036 samples, 0.19%)</title><rect x="12.3" y="533" width="2.2" height="15.0" fill="rgba(55,125,205,0.23)" rx="2" ry="2" />
+<text  x="15.31" y="543.5" ></text>
+</g>
+<g >
+<title>git_diff_find_similar (5,005,005 samples, 0.03%)</title><rect x="93.9" y="533" width="0.3" height="15.0" fill="rgba(55,125,205,0.59)" rx="2" ry="2" />
+<text  x="96.86" y="543.5" ></text>
+</g>
+<g >
+<title>iterator_advance (7,007,007 samples, 0.04%)</title><rect x="155.7" y="533" width="0.4" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="158.70" y="543.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="142.9" y="485" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="145.92" y="495.5" ></text>
+</g>
+<g >
+<title>[libcoreclr.so] (6,006,006 samples, 0.03%)</title><rect x="10.1" y="453" width="0.3" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="13.06" y="463.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,002,002 samples, 0.01%)</title><rect x="52.5" y="501" width="0.1" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="55.48" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (88,088,088 samples, 0.45%)</title><rect x="62.5" y="501" width="5.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="65.52" y="511.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (3,003,003 samples, 0.02%)</title><rect x="91.0" y="485" width="0.2" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="94.00" y="495.5" ></text>
+</g>
+<g >
+<title>git_oid_size (10,010,010 samples, 0.05%)</title><rect x="103.5" y="517" width="0.6" height="15.0" fill="rgba(241,80,47,0.76)" rx="2" ry="2" />
+<text  x="106.48" y="527.5" ></text>
+</g>
+<g >
+<title>git__free (10,010,010 samples, 0.05%)</title><rect x="90.2" y="501" width="0.6" height="15.0" fill="rgba(241,80,47,0.81)" rx="2" ry="2" />
+<text  x="93.21" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (4,004,004 samples, 0.02%)</title><rect x="73.9" y="421" width="0.2" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="76.90" y="431.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (6,006,006 samples, 0.03%)</title><rect x="10.1" y="517" width="0.3" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="13.06" y="527.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="485" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="495.5" ></text>
+</g>
+<g >
+<title>git_hashmap_str_hash (7,007,007 samples, 0.04%)</title><rect x="88.9" y="485" width="0.5" height="15.0" fill="rgba(55,125,205,0.44)" rx="2" ry="2" />
+<text  x="91.93" y="495.5" ></text>
+</g>
+<g >
+<title>hashsig_cmp_min (48,048,048 samples, 0.25%)</title><rect x="151.0" y="533" width="2.9" height="15.0" fill="rgba(55,125,205,0.54)" rx="2" ry="2" />
+<text  x="153.95" y="543.5" ></text>
+</g>
+<g >
+<title>git_pack_offsetmap_get (7,007,007 samples, 0.04%)</title><rect x="105.2" y="485" width="0.4" height="15.0" fill="rgba(241,80,47,0.88)" rx="2" ry="2" />
+<text  x="108.18" y="495.5" ></text>
+</g>
+<g >
+<title>[unknown] (5,005,005 samples, 0.03%)</title><rect x="11.2" y="437" width="0.3" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.22" y="447.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_lock (4,004,004 samples, 0.02%)</title><rect x="158.5" y="533" width="0.2" height="15.0" fill="rgba(241,80,47,0.88)" rx="2" ry="2" />
+<text  x="161.50" y="543.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (10,010,010 samples, 0.05%)</title><rect x="90.2" y="485" width="0.6" height="15.0" fill="rgba(55,125,205,0.49)" rx="2" ry="2" />
+<text  x="93.21" y="495.5" ></text>
+</g>
+<g >
+<title>git_hashmap_str_hash (2,002,002 samples, 0.01%)</title><rect x="47.7" y="501" width="0.2" height="15.0" fill="rgba(55,125,205,0.44)" rx="2" ry="2" />
+<text  x="50.73" y="511.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,007,007 samples, 0.04%)</title><rect x="11.5" y="373" width="0.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="14.52" y="383.5" ></text>
+</g>
+<g >
+<title>[unknown] (14,233,233,219 samples, 73.34%)</title><rect x="324.6" y="437" width="865.4" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="327.64" y="447.5" >[unknown]</text>
+</g>
+<g >
+<title>[unknown] (2,002,002 samples, 0.01%)</title><rect x="145.9" y="261" width="0.1" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="148.90" y="271.5" ></text>
+</g>
+<g >
+<title>[unknown] (77,077,077 samples, 0.40%)</title><rect x="63.2" y="469" width="4.7" height="15.0" fill="rgba(55,125,205,0.29)" rx="2" ry="2" />
+<text  x="66.19" y="479.5" ></text>
+</g>
+</g>
+</svg>
